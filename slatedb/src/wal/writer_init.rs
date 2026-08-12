@@ -15,16 +15,32 @@ use slatedb_common::metrics::MetricsRecorderHelper;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Keep enough WAL SST opens in flight to hide object-store latency during
+/// recovery, while avoiding an unbounded increase in replay memory.
+const MAX_WAL_REPLAY_SST_BATCH_SIZE: usize = 16;
+
 #[derive(Clone, Copy)]
 pub(crate) struct WalWriterInitOptions {
     max_wal_bytes_size: usize,
+    wal_replay_sst_batch_size: usize,
     max_flush_interval: Option<Duration>,
 }
 
 impl From<&Settings> for WalWriterInitOptions {
     fn from(settings: &Settings) -> Self {
+        // WAL SSTs are normally bounded by l0_sst_size_bytes. Use the
+        // existing unflushed-memory budget to limit how many eager WAL opens
+        // recovery may have in flight, without adding another public setting.
+        let wal_replay_sst_batch_size = MAX_WAL_REPLAY_SST_BATCH_SIZE.min(
+            settings
+                .max_unflushed_bytes
+                .checked_div(settings.l0_sst_size_bytes)
+                .unwrap_or(0)
+                .max(1),
+        );
         Self {
             max_wal_bytes_size: settings.l0_sst_size_bytes,
+            wal_replay_sst_batch_size,
             max_flush_interval: settings.flush_interval,
         }
     }
@@ -35,6 +51,7 @@ pub(crate) struct WalWriterInit {
     recorder: MetricsRecorderHelper,
     table_store: Arc<TableStore>,
     max_wal_bytes_size: usize,
+    wal_replay_sst_batch_size: usize,
     max_flush_interval: Option<Duration>,
     empty_wal_id: u64,
     task_executor: Arc<MessageHandlerExecutor>,
@@ -61,6 +78,7 @@ impl WalWriterInit {
             recorder,
             table_store,
             max_wal_bytes_size: options.max_wal_bytes_size,
+            wal_replay_sst_batch_size: options.wal_replay_sst_batch_size,
             max_flush_interval: options.max_flush_interval,
             empty_wal_id,
             task_executor,
@@ -115,7 +133,7 @@ impl wal::WriterInit for WalWriterInit {
                 let replay_iterator = WalIterator::range(
                     replay_after_wal_id + 1..empty_wal_id + 1,
                     WalIteratorOptions {
-                        sst_batch_size: 4,
+                        sst_batch_size: self.wal_replay_sst_batch_size,
                         sst_iter_options: SstIteratorOptions {
                             max_fetch_tasks: 1,
                             blocks_to_fetch: 256,
@@ -153,5 +171,30 @@ impl wal::WriterInit for WalWriterInit {
                 empty_wal_id += 1;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WalWriterInitOptions, MAX_WAL_REPLAY_SST_BATCH_SIZE};
+    use crate::Settings;
+
+    #[test]
+    fn wal_replay_batch_size_uses_default_memory_budget() {
+        let options = WalWriterInitOptions::from(&Settings::default());
+        assert_eq!(
+            options.wal_replay_sst_batch_size,
+            MAX_WAL_REPLAY_SST_BATCH_SIZE
+        );
+    }
+
+    #[test]
+    fn wal_replay_batch_size_is_limited_by_unflushed_memory_budget() {
+        let mut settings = Settings::default();
+        settings.l0_sst_size_bytes = 64 * 1024 * 1024;
+        settings.max_unflushed_bytes = settings.l0_sst_size_bytes + 1;
+
+        let options = WalWriterInitOptions::from(&settings);
+        assert_eq!(options.wal_replay_sst_batch_size, 1);
     }
 }
